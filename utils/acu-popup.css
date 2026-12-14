@@ -62,3 +62,11 @@ html.settings-page { width: auto; }
 .settings-page .popup-footer { bottom: 0; }
 .settings-page #open-settings { display: none; }
 .settings-page #llmPrompt { min-height: 180px; }
+html.embedded-popup, .embedded-popup body { width: auto; max-height: none; height: auto; overflow: visible; }
+.embedded-popup #app { height: auto; }
+.embedded-popup .popup-content { overflow: visible; }
+.embedded-popup #open-settings { display: none; }
+.sidepanel-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.sidepanel-row strong { font-size: 13px; font-weight: 600; }
+.sidepanel-row small { display: block; color: var(--acu-muted); font-size: 11px; margin-top: 4px; }
+.sidepanel-row button { flex-shrink: 0; font-size: 12px; min-height: 34px; }

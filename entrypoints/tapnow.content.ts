@@ -28,13 +28,12 @@ import {
 } from "../utils/reviewer";
 import {
   buildReferenceBindings,
-  relationsFromPayload,
-  snapshotFromPayload,
   toReviewConnectionInfo,
   toReviewNodeInfo,
   type TapNowApiNode,
   type TapNowCanvasSnapshot
 } from "../utils/tapnow";
+import { readTapNowSnapshot } from "../utils/tapnow-api";
 import {
   LLM_REQUEST_TIMEOUT_MS,
   selectPreparedImages
@@ -54,9 +53,15 @@ import {
 
 interface LlmResponse {
   creativeMemory?: ReviewDraft["creativeMemory"];
-  videoEvidence?: Array<{ materialId: string; url: string; frameCount: number;
-    sampledTimestamps: string[]; audio?: NonNullable<ReviewDraft["videoMaterials"]>[number]["audio"];
-    error?: string; omittedFrames?: number }>;
+  videoEvidence?: Array<{
+    materialId: string;
+    url: string;
+    frameCount: number;
+    sampledTimestamps: string[];
+    audio?: NonNullable<ReviewDraft["videoMaterials"]>[number]["audio"];
+    error?: string;
+    omittedFrames?: number;
+  }>;
   ok: boolean;
   error?: string;
   diagnostics?: LlmRequestDiagnostics;
@@ -92,15 +97,20 @@ interface LlmResponse {
 type ActiveField = HTMLTextAreaElement | HTMLInputElement | HTMLElement;
 
 export default defineContentScript({
-  matches: TAPNOW_MATCHES,
+  matches: [...TAPNOW_MATCHES, "https://workrally.qq.com/*"],
   runAt: "document_idle",
   main(ctx) {
+    const workrally = location.origin === "https://workrally.qq.com";
+    function dockRoute(url: string) {
+      if (!workrally) return companionRoute(url);
+      return { workspace: true, canvasId: null };
+    }
     let updateRoute = (_url?: string) => {};
     let disposeMount = () => {};
     const mount = () => {
       updateRoute();
       if (
-        !companionRoute(location.href).workspace ||
+        !dockRoute(location.href).workspace ||
         document.getElementById("tapnow-companion-host")
       ) {
         return;
@@ -152,7 +162,8 @@ export default defineContentScript({
         <style>${acuTheme}\n${panelStyle}</style>
         <div class="dock" role="toolbar" aria-label="TapNow 插件">
           <button class="grip" title="拖动插件入口" aria-label="拖动插件入口"></button>
-          <button class="launcher" type="button" title="审阅当前聚焦节点">副驾驶</button>
+          <button class="launcher" type="button" title="审阅当前聚焦节点">节点审阅</button>
+          <button class="creative" type="button" title="打开画布摘要、问答和创作工具">副驾驶</button>
           <button class="reset-position" title="恢复入口位置" aria-label="恢复入口位置"></button>
         </div>
         <section class="panel hidden" aria-label="TapNow Companion 审核面板">
@@ -179,6 +190,18 @@ export default defineContentScript({
       }, { signal: lifecycle.signal });
       const launcher = shadow.querySelector<HTMLButtonElement>(".launcher")!;
       const dock = shadow.querySelector<HTMLDivElement>(".dock")!;
+      launcher.hidden = workrally;
+      const creative = shadow.querySelector<HTMLButtonElement>(".creative")!;
+      creative.onclick = async () => {
+        try {
+          const response = await browser.runtime.sendMessage({ type: "tapnow:open-panel" });
+          if (response?.ok) {
+            creative.textContent = "副驾驶";
+            return;
+          }
+        } catch { /* The extension may have just been updated. */ }
+        creative.textContent = "请从扩展图标打开";
+      };
       const grip = shadow.querySelector<HTMLButtonElement>(".grip")!;
       const resetPosition = shadow.querySelector<HTMLButtonElement>(".reset-position")!;
       grip.append(createElement(GripVertical));
@@ -454,59 +477,19 @@ export default defineContentScript({
           )}?with_nodes=true&with_connections=true`,
           location.origin
         ).toString();
-        const accessToken = localStorage.getItem("access_token");
-        if (!accessToken) {
-          throw new Error("TapNow 页面没有可用的登录会话。");
-        }
-        const response = await fetch(endpoint, {
-          credentials: "include",
-          headers: { Authorization: `Bearer ${accessToken}` }
-        });
-        if (!response.ok) {
-          throw new Error(`TapNow 画布接口 HTTP ${response.status}`);
-        }
-        const snapshot = snapshotFromPayload(await response.json());
-        if (!snapshot) {
-          throw new Error("TapNow 画布接口没有返回节点和连线数据。");
-        }
-
         const relationsEndpoint = new URL(
           `/api/canvas/v1/canvases/${encodeURIComponent(
             canvasId
           )}/nodes?limit=1000&include_relations=true`,
           location.origin
         ).toString();
-        let relationsError = "";
-        try {
-          const relationsResponse = await fetch(relationsEndpoint, {
-            credentials: "include",
-            headers: { Authorization: `Bearer ${accessToken}` }
-          });
-          if (!relationsResponse.ok) {
-            throw new Error(
-              `TapNow 节点关系接口 HTTP ${relationsResponse.status}`
-            );
-          }
-          snapshot.relations =
-            relationsFromPayload(await relationsResponse.json()) || undefined;
-          if (!snapshot.relations) {
-            throw new Error("TapNow 节点关系接口没有返回 relations。");
-          }
-        } catch (error) {
-          relationsError =
-            error instanceof Error ? error.message : String(error);
-        }
-        return {
-          snapshot,
-          endpoint,
-          relationsEndpoint,
-          relationsError
-        };
+        const accessToken = localStorage.getItem("access_token") || "";
+        return readTapNowSnapshot(endpoint, relationsEndpoint, accessToken, fetch);
       }
 
       function focusedReferenceUrls(element: Element | null): string[] {
         if (!element) return [];
-        return [...element.querySelectorAll(
+        return [...element.querySelectorAll<HTMLImageElement>(
           "[data-testid='canvas-node-generation-input-bar'] img"
         )]
           .filter(visible)
@@ -917,11 +900,13 @@ export default defineContentScript({
         };
 
         const apiPrompt = promptValue(apiFocusInfo?.prompt);
+        const runningPrompt = nodeElement?.querySelector<HTMLElement>(".cv2-node-running__prompt");
         const apiOutputText = apiFocusInfo?.text || "";
         const domCurrentPrompt =
           nodeType === "text" ? promptValue(currentNodeText) : "";
         const promptCandidates = [
           { source: "focused-node-input", value: fieldPrompt },
+          { source: "running-node-prompt", value: runningPrompt && visible(runningPrompt) ? promptValue(runningPrompt.innerText) : "" },
           { source: "tapnow-api.node.data.prompt", value: apiPrompt },
           {
             source: "tapnow-api.node.data.text",
@@ -1113,9 +1098,12 @@ export default defineContentScript({
           const url = sourceImageUrl(candidate.url).slice(0, 2_000);
           if (isVideoMaterial(url, candidate.sourceNodeType)) {
             if (!videoMaterials.some(video => video.url === url) && videoMaterials.length < 8) {
-              videoMaterials.push({ materialId: `video-${videoMaterials.length + 1}`, url,
+              videoMaterials.push({
+                materialId: `video-${videoMaterials.length + 1}`,
+                url,
                 sourceNodeId: candidate.sourceNodeId,
-                role: candidate.role === "focused-node-output" ? "focused-video-output-unbound" : "upstream-video-reference" });
+                role: candidate.role === "focused-node-output" ? "focused-video-output-unbound" : "upstream-video-reference"
+              });
             }
             return null;
           }
@@ -1173,9 +1161,15 @@ export default defineContentScript({
         // A DOM image-reference strip can omit upstream video inputs entirely.
         for (const info of incomingInfos) {
           for (const media of info.media) {
-            if (isVideoMaterial(media.url, info.nodeType)) await addImageMaterial({ ...media,
-              sourceNodeId: info.id, sourceNodeType: info.nodeType, sourceTitle: info.title,
-              role: "upstream-reference" });
+            if (isVideoMaterial(media.url, info.nodeType)) {
+              await addImageMaterial({
+                ...media,
+                sourceNodeId: info.id,
+                sourceNodeType: info.nodeType,
+                sourceTitle: info.title,
+                role: "upstream-reference"
+              });
+            }
           }
         }
         const referenceBindings = buildReferenceBindings(
@@ -1242,7 +1236,7 @@ export default defineContentScript({
           outgoingConnections,
           referenceBindings,
           snapshot: {
-            source: apiFocusInfo ? "tapnow-api" : "focused-page-dom",
+            source: apiSnapshot && apiFocusInfo ? "tapnow-api" : "focused-page-dom",
             endpoint: apiEndpoint || null,
             nodeCount: apiSnapshot?.nodes.length ?? null,
             connectionCount: apiSnapshot?.connections.length ?? null,
@@ -1257,10 +1251,11 @@ export default defineContentScript({
                     : "dom-edge-order",
             relationsEndpoint: apiRelationsEndpoint || null,
             relationsError: apiRelationsError || null,
-            error: apiSnapshotError || null
+            error: apiSnapshotError || null,
+            incomplete: !apiSnapshot || Boolean(apiRelationsError)
           },
           fieldCount: textMaterials.length,
-          source: apiFocusInfo
+          source: apiSnapshot && apiFocusInfo
             ? "focused-page-node+tapnow-api"
             : "focused-page-node"
         };
@@ -1395,7 +1390,7 @@ export default defineContentScript({
           outgoingConnections: draft.outgoingConnections || [],
           referenceBindings: draft.referenceBindings || [],
           snapshot: draft.snapshot || null,
-          videos: (draft.videoMaterials || []).map(({frames, ...video}) => ({ ...video, frameCount: frames?.length || video.preparedFrameCount || 0 })),
+          videos: (draft.videoMaterials || []).map(({ frames, ...video }) => ({ ...video, frameCount: frames?.length || video.preparedFrameCount || 0 })),
           images: (draft.imageMaterials || []).map((image) => ({
             materialId: image.materialId || null,
             url: image.url,
@@ -1681,9 +1676,15 @@ export default defineContentScript({
           if (Array.isArray(response?.videoEvidence)) {
             for (const video of draft.videoMaterials || []) {
               const evidence = response.videoEvidence.find((item: any) => item.materialId === video.materialId && item.url === video.url);
-              if (evidence) Object.assign(video, { audio: evidence.audio, error: evidence.error,
-                omittedFrames: evidence.omittedFrames, preparedFrameCount: evidence.frameCount,
-                sampledTimestamps: evidence.sampledTimestamps });
+              if (evidence) {
+                Object.assign(video, {
+                  audio: evidence.audio,
+                  error: evidence.error,
+                  omittedFrames: evidence.omittedFrames,
+                  preparedFrameCount: evidence.frameCount,
+                  sampledTimestamps: evidence.sampledTimestamps
+                });
+              }
             }
           }
           const current = await getDraft(false);
@@ -1699,6 +1700,7 @@ export default defineContentScript({
             (response?.result?.requestStats
               ? {
                   ...response.result.requestStats,
+                    model: response.result.model,
                   phase: "completed" as const,
                   timedOut: false
                 }
@@ -1820,7 +1822,7 @@ export default defineContentScript({
       }, { signal: lifecycle.signal });
       let lastRoute = "";
       updateRoute = (url = location.href) => {
-        const { canvasId: canvas, workspace } = companionRoute(url);
+        const { canvasId: canvas, workspace } = dockRoute(url);
         const route = `${new URL(url).pathname}:${canvas || ""}`;
         if (route !== lastRoute) {
           lastRoute = route;
@@ -1838,17 +1840,24 @@ export default defineContentScript({
       updateRoute();
       detectButton.addEventListener("click", () => void detect());
 
-      document.addEventListener("focusin", (event) => {
+      if (!workrally) document.addEventListener("focusin", (event) => {
         rememberActive(event.target as Element | null);
       }, { capture: true, signal: lifecycle.signal });
-      document.addEventListener("pointerdown", (event) => {
+      if (!workrally) document.addEventListener("pointerdown", (event) => {
         rememberActive(event.target as Element | null);
       }, { capture: true, signal: lifecycle.signal });
 
-      void loadCompanionSettings(browser.storage).then(({ settings }) => {
+      const applySettings = async () => {
+        const { settings } = await loadCompanionSettings(browser.storage);
         state.settings = settings;
-        launcher.hidden = !state.settings.enabled;
-      });
+        dock.hidden = !settings.enabled;
+      };
+      void applySettings();
+      const settingsChanged = (_changes: unknown, area: string) => {
+        if (area === "sync") void applySettings();
+      };
+      browser.storage.onChanged?.addListener(settingsChanged);
+      lifecycle.signal.addEventListener("abort", () => browser.storage.onChanged?.removeListener(settingsChanged));
       loadLauncherPosition();
     };
 

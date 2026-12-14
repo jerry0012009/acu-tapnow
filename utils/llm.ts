@@ -2,7 +2,8 @@ import type {
   ReviewDecision,
   ReviewDraft,
   ReviewIssue,
-  ReviewNodeInfo
+  ReviewNodeInfo,
+  ReviewSettings
 } from "./reviewer";
 import { DEFAULT_LLM_PROMPT } from "./reviewer";
 import { videoFrameImages } from "./video";
@@ -392,7 +393,7 @@ function withoutStructuredOutput(body: Record<string, any>): Record<string, any>
 
 function parseJson(
   text: string
-): Omit<LlmReview, "provider" | "model"> {
+): Omit<LlmReview, "provider" | "model" | "requestStats"> {
   const trimmed = text.trim();
   const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i)?.[1];
   const candidate = fenced || trimmed;
@@ -500,7 +501,7 @@ function chatText(payload: any): string {
   return "";
 }
 
-function assertOpenAiUrl(baseUrl: string, allowTestEndpoint = false): string {
+export function assertOpenAiUrl(baseUrl: string, allowTestEndpoint = false): string {
   const url = new URL(baseUrl);
   const testEndpoint =
     allowTestEndpoint &&
@@ -520,6 +521,25 @@ function assertOpenAiUrl(baseUrl: string, allowTestEndpoint = false): string {
 
 function isAcuEndpoint(raw: string): boolean {
   try { normalizeAcuEndpoint(raw); return true; } catch { return false; }
+}
+
+export async function answerQuestion(prompt: string, settings: ReviewSettings, apiKey: string, signal: AbortSignal) {
+  if (!apiKey || !settings.llmEnabled) throw new Error("请先在设置中配置模型和 API Key。");
+  const base = assertOpenAiUrl(settings.llmBaseUrl);
+  const chat = settings.llmProtocol === "chat_completions";
+  const body = chat ? { messages: [{ role: "user", content: prompt }] } : { input: prompt };
+  const response = await fetch(`${base}/${chat ? "chat/completions" : "responses"}`, {
+    method: "POST", credentials: "omit", redirect: "error",
+    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ model: settings.llmModel, ...body, stream: false }),
+    signal: AbortSignal.any([signal, AbortSignal.timeout(LLM_REQUEST_TIMEOUT_MS)])
+  });
+  if (!response.ok) throw new Error(`模型请求失败 HTTP ${response.status}，请检查连接设置后重试。`);
+  const raw = await response.text();
+  const answer = !chat && /^(event:|data:)/m.test(raw) ? responsesStreamText(raw)
+    : (chat ? chatText : responseText)(JSON.parse(raw));
+  if (!answer?.trim()) throw new Error("模型没有返回可显示的文本。");
+  return answer;
 }
 
 function retryableFailure(status: number, raw: string): boolean {
@@ -623,7 +643,7 @@ async function responseTextWithTimeout(
       let mode: ResponseReadResult["mode"] = contentTypeIsEventStream
         ? "sse"
         : "unknown";
-      const readStream = async () => {
+      const readStream = async (): Promise<ResponseReadResult> => {
         try {
           while (true) {
             const { done, value } = await reader.read();

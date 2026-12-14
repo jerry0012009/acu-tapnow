@@ -134,6 +134,7 @@ export interface ReviewDraft {
     relationsEndpoint?: string | null;
     relationsError?: string | null;
     error?: string | null;
+    incomplete?: boolean;
   };
   fieldCount?: number;
   source?: string;

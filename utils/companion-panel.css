@@ -1,7 +1,9 @@
 :host { all: initial; position: fixed; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0; border: 0; background: transparent; pointer-events: none; z-index: 2147483647; font-family: "Segoe UI", -apple-system, sans-serif; }
 .dock { position: fixed; right: 20px; bottom: 190px; display: flex; align-items: center; gap: 4px; max-width: calc(100vw - 16px); padding: 5px; border: 1px solid var(--acu-line); border-radius: 8px; background: var(--acu-surface); box-shadow: 0 4px 20px #0005; pointer-events: auto; z-index: 2; }
 .dock button { min-height: 34px; padding: 6px 9px; font-size: 12px; white-space: nowrap; border: 0; }
+.dock button[hidden], .dock[hidden] { display: none; }
 .dock .launcher { color: var(--acu-accent); background: var(--acu-accent-soft); }
+.dock .creative { color: var(--acu-text); background: var(--acu-raised); }
 .dock .grip, .dock .reset-position { background: transparent; color: var(--acu-muted); padding: 5px; }
 .dock svg { width: 16px; height: 16px; }
 .dock .grip { cursor: grab; touch-action: none; user-select: none; }

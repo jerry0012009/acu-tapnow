@@ -1,18 +1,5 @@
 # TapNow ZIP Distribution And Runtime Setup
 
-Companion and Backup 0.1.34 support both `app.tapnow.media` (mainland China)
-and `app.tapnow.ai` (international), on classic and new canvases. After updating,
-reload both extensions in Chrome, allow site access for the TapNow site you use,
-and refresh the canvas tab. Backup reads the selected site's own login session.
-
-TapNow 0.1.31 unifies Companion, Backup, the canvas panel, local library and
-connection screens with the ACU charcoal/orange interface. Companion settings
-use a scrolling popup with persistent Save and collapsed advanced fields.
-The update preserves extension identities, credentials and backup formats.
-See [visual design](docs/ACU_PLUGIN_VISUAL_DESIGN.md) and
-[acceptance](docs/ACU_PLUGIN_VISUAL_ACCEPTANCE.md). Release assets and the Runtime
-catalog are activated only after the tagged workflow and downloaded ZIP checks.
-
 TapNow 0.1.26 simplifies connection screens to a current action and a short result.
 It retains native connection directly inside both Chrome action popups,
 without externally navigating to chrome-extension pages. It retains official
@@ -59,8 +46,8 @@ settings remain editable; manual save exits managed-model mode.
 
 ```sh
 npm ci
-npm test
 npm run extension:zip
+npm test
 node scripts/runtime-channel.mjs
 node scripts/export-runtime-source.mjs EMPTY_DIRECTORY
 ```

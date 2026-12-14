@@ -24,7 +24,7 @@ async function compressImage(
 ): Promise<{ bytes: Uint8Array; method: string } | null> {
   try {
     const bitmap = await createImageBitmap(
-      new Blob([bytes.buffer], { type: contentType })
+      new Blob([bytes.slice()], { type: contentType })
     );
     const maxDimension = 2048;
     const scale = Math.min(
@@ -62,8 +62,16 @@ async function compressImage(
 }
 
 export default defineBackground(() => {
-  browser.runtime.onInstalled.addListener(details => {
+  browser.runtime.onInstalled?.addListener(details => {
     if (details.reason === "install") void browser.tabs.create({ url: browser.runtime.getURL("/connect.html") });
+  });
+  browser.runtime.onMessage.addListener((message, sender, respond) => {
+    if (message?.type !== "tapnow:open-panel" || !sender.tab) return false;
+    // Keep Chrome's user gesture when the canvas dock opens the global side panel.
+    browser.sidePanel.open({ windowId: sender.tab.windowId }).then(
+      () => respond({ ok: true }), () => respond({ ok: false })
+    );
+    return true;
   });
   browser.runtime.onMessage.addListener(messageListener<Browser.runtime.MessageSender>([
     "tapnow:capture-image", "tapnow:llm-review"
