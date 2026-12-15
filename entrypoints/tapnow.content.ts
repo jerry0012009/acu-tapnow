@@ -1,11 +1,13 @@
 import { browser } from "wxt/browser";
-import { createElement, GripVertical, RotateCcw, X, ScanLine, Sparkles } from "lucide";
+import { createElement, GripVertical, RotateCcw, X, ScanLine, Sparkles, Send } from "lucide";
+import { digest, draftIdentity, type ReviewTicket } from "../utils/visual-review";
+import { prepareOriginal, type CapturedImage } from "../utils/review-image";
 import acuTheme from "../viewer/acu-theme.css?inline";
 import panelStyle from "../utils/companion-panel.css?inline";
 import { parseCreativeMemory, creativeMemoryMarkup } from "../utils/creative-memory";
 import { companionRoute } from "../utils/tapnow-route";
 import { TAPNOW_MATCHES } from "../utils/tapnow-site";
-import { isVideoMaterial, videoDraftIdentity } from "../utils/video";
+import { isVideoMaterial } from "../utils/video";
 import { loadCompanionSettings } from "../utils/companion-settings";
 import {
   canvasRoot,
@@ -35,7 +37,8 @@ import {
 } from "../utils/tapnow";
 import { readTapNowSnapshot } from "../utils/tapnow-api";
 import {
-  LLM_REQUEST_TIMEOUT_MS,
+  IMAGE_REVIEW_TIMEOUT_MS,
+  MAX_IMAGE_DATA_URL_CHARS,
   selectPreparedImages
 } from "../utils/limits";
 import {
@@ -48,10 +51,14 @@ import {
   MAX_REVIEW_TEXT_MATERIAL_ITEM_CHARS,
   MAX_REVIEW_TEXT_MATERIALS,
   MAX_REVIEW_UPSTREAM_CHARS,
+  MAX_REVIEW_REQUEST_BYTES,
+  MAX_REVIEW_TEXT_CHARS,
   MAX_SINGLE_IMAGE_BYTES
 } from "../utils/limits";
 
 interface LlmResponse {
+  ticket?: ReviewTicket;
+  feedbackNotice?: string;
   creativeMemory?: ReviewDraft["creativeMemory"];
   videoEvidence?: Array<{
     materialId: string;
@@ -63,9 +70,11 @@ interface LlmResponse {
     omittedFrames?: number;
   }>;
   ok: boolean;
+  skipped?: boolean;
   error?: string;
   diagnostics?: LlmRequestDiagnostics;
   result?: {
+    teamReview?: boolean;
     decision: "allow" | "warn" | "block";
     summary: string;
     issues: LocalReview["issues"];
@@ -163,15 +172,16 @@ export default defineContentScript({
         <div class="dock" role="toolbar" aria-label="TapNow 插件">
           <button class="grip" title="拖动插件入口" aria-label="拖动插件入口"></button>
           <button class="launcher" type="button" title="审阅当前聚焦节点">节点审阅</button>
-          <button class="creative" type="button" title="打开画布摘要、问答和创作工具">副驾驶</button>
+          <button class="backup-panel" type="button" title="打开网页备份与设置">网页备份</button>
           <button class="reset-position" title="恢复入口位置" aria-label="恢复入口位置"></button>
         </div>
         <section class="panel hidden" aria-label="TapNow Companion 审核面板">
           <header class="header">
-            <div class="acu-brand"><span class="acu-mark" aria-hidden="true">A</span><div><span class="acu-wordmark">ACU 副驾驶</span><span class="acu-edition">当前节点检测</span></div></div>
+            <div class="acu-brand"><span class="acu-mark" aria-hidden="true">A</span><div><span class="acu-wordmark">ACU 节点审阅</span></div></div>
             <button class="close" type="button" aria-label="关闭" title="关闭"></button>
           </header>
           <div class="body"></div>
+          <div class="learn-notice">有写入权限的 GYZ 成员提交审阅后，系统会自动评估当前提示词，供团队复用。</div>
           <footer class="footer">
             <button class="action close-action" type="button">关闭</button>
             <button class="action primary detect" type="button">检测</button>
@@ -191,16 +201,16 @@ export default defineContentScript({
       const launcher = shadow.querySelector<HTMLButtonElement>(".launcher")!;
       const dock = shadow.querySelector<HTMLDivElement>(".dock")!;
       launcher.hidden = workrally;
-      const creative = shadow.querySelector<HTMLButtonElement>(".creative")!;
-      creative.onclick = async () => {
+      const backupPanel = shadow.querySelector<HTMLButtonElement>(".backup-panel")!;
+      backupPanel.onclick = async () => {
         try {
           const response = await browser.runtime.sendMessage({ type: "tapnow:open-panel" });
           if (response?.ok) {
-            creative.textContent = "副驾驶";
+            backupPanel.textContent = "网页备份";
             return;
           }
         } catch { /* The extension may have just been updated. */ }
-        creative.textContent = "请从扩展图标打开";
+        backupPanel.textContent = "请从扩展图标打开";
       };
       const grip = shadow.querySelector<HTMLButtonElement>(".grip")!;
       const resetPosition = shadow.querySelector<HTMLButtonElement>(".reset-position")!;
@@ -211,6 +221,8 @@ export default defineContentScript({
       const close = shadow.querySelector<HTMLButtonElement>(".close")!;
       const closeAction = shadow.querySelector<HTMLButtonElement>(".close-action")!;
       const detectButton = shadow.querySelector<HTMLButtonElement>(".detect")!;
+      let reviewStage = "";
+      let previousReview: { identity: string; result: NonNullable<LlmResponse["result"]> } | null = null;
       close.append(createElement(X));
       detectButton.prepend(createElement(ScanLine));
       launcher.prepend(createElement(Sparkles));
@@ -231,6 +243,23 @@ export default defineContentScript({
         return canvasRoot(document, companionRoute(location.href).canvasId);
       }
 
+      function currentSelection() {
+        const root = currentCanvasRoot();
+        const selected = root.querySelectorAll(`${CANVAS_NODE_SELECTOR}.selected`);
+        if (selected.length === 1) return getNodeId(selected[0]);
+        if (selected.length || root.querySelector(CANVAS_NODE_SELECTOR)) return null;
+        return state.activeNode && root.contains(state.activeNode) ? getNodeId(state.activeNode) : null;
+      }
+
+      function matchesSelection(draft: ReviewDraft) {
+        return Boolean(draft.nodeId && draft.nodeId === currentSelection() &&
+          draft.canvasId === companionRoute(location.href).canvasId);
+      }
+
+      const selectionObserver = new MutationObserver(() => {
+        if (state.lastDraft && !matchesSelection(state.lastDraft)) closePanel();
+      });
+
       function rememberActive(target: Element | null) {
         if (!target || host.contains(target)) return;
         updateRoute();
@@ -241,8 +270,10 @@ export default defineContentScript({
         // V2's floating prompt editor is portaled outside the node wrapper.
         // Keep the node identity while editing it or interacting with canvas chrome.
         if (!node) {
-          if (field?.closest(PROMPT_SELECTOR) && root.querySelector(`${CANVAS_NODE_SELECTOR}.selected`)) {
+          if (field?.closest(PROMPT_SELECTOR) && currentSelection()) {
             state.activeField = field;
+            state.activeNodeId = currentSelection();
+            state.activeNode = findNodeById(state.activeNodeId);
           }
           return;
         }
@@ -522,188 +553,35 @@ export default defineContentScript({
         );
       }
 
-      function blobToDataUrl(blob: Blob): Promise<string> {
-        return new Promise((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(String(reader.result));
-          reader.onerror = () => reject(reader.error);
-          reader.readAsDataURL(blob);
-        });
+      async function captureImage(url: string): Promise<CapturedImage> {
+        const source = captureSourceUrl(url);
+        try {
+          const response = await fetch(source, { credentials: "include", cache: "no-store", signal: AbortSignal.timeout(20_000) });
+          if (response.ok) return await prepareOriginal(await response.blob(), source);
+        } catch { /* The extension can fetch originals when the page cannot use CORS. */ }
+        try {
+          return await browser.runtime.sendMessage({ type: "tapnow:capture-image", url: source }) as CapturedImage;
+        } catch { return { error: "无法读取图片。" }; }
       }
 
-      async function captureImage(
-        image: HTMLImageElement | string
-      ): Promise<{
-        dataUrl?: string;
-        sourceUrl?: string;
-        error?: string;
-        compression?: {
-          applied: boolean;
-          method: string;
-          originalBytes?: number | null;
-          preparedBytes?: number | null;
-        };
-      }> {
-        async function encodeCanvas(
-          canvas: HTMLCanvasElement
-        ): Promise<{ dataUrl: string; bytes: number } | undefined> {
-          for (const quality of [0.82, 0.68, 0.52]) {
-            const output = await new Promise<Blob | null>((resolve) =>
-              canvas.toBlob(resolve, "image/jpeg", quality)
-            );
-            if (output && output.size <= MAX_SINGLE_IMAGE_BYTES) {
-              return {
-                dataUrl: await blobToDataUrl(output),
-                bytes: output.size
-              };
-            }
-          }
-          return undefined;
-        }
-
-        async function compressBlob(
-          blob: Blob
-        ): Promise<{ dataUrl: string; bytes: number } | undefined> {
-          try {
-            const bitmap = await createImageBitmap(blob);
-            const maxDimension = 2048;
-            const scale = Math.min(
-              1,
-              maxDimension / Math.max(bitmap.width, bitmap.height)
-            );
-            const canvas = document.createElement("canvas");
-            canvas.width = Math.max(1, Math.round(bitmap.width * scale));
-            canvas.height = Math.max(1, Math.round(bitmap.height * scale));
-            canvas.getContext("2d")?.drawImage(
-              bitmap,
-              0,
-              0,
-              canvas.width,
-              canvas.height
-            );
-            bitmap.close();
-            return await encodeCanvas(canvas);
-          } catch {
-            return undefined;
-          }
-        }
-
-        const source =
-          typeof image === "string"
-            ? captureSourceUrl(image)
-            : captureSourceUrl(image.currentSrc || image.src);
-        try {
-          const response = await fetch(source, { credentials: "include" });
-          if (response.ok) {
-            const blob = await response.blob();
-            if (blob.size <= MAX_SINGLE_IMAGE_BYTES) {
-              return {
-                dataUrl: await blobToDataUrl(blob),
-                sourceUrl: source,
-                compression: {
-                  applied: false,
-                  method: "original",
-                  originalBytes: blob.size,
-                  preparedBytes: blob.size
-                }
-              };
-            }
-            const compressed = await compressBlob(blob);
-            if (compressed) {
-              return {
-                dataUrl: compressed.dataUrl,
-                sourceUrl: source,
-                compression: {
-                  applied: true,
-                  method: "page-canvas-jpeg-2048",
-                  originalBytes: blob.size,
-                  preparedBytes: compressed.bytes
-                }
-              };
-            }
-            return {
-              error: `原图超过 ${MAX_SINGLE_IMAGE_BYTES / 1_000_000} MB，压缩后仍无法控制在发送上限内。`
-            };
-          }
-        } catch {
-          // The extension fetch below handles media hosts that reject page CORS.
-        }
-        try {
-          if (typeof image !== "string") {
-            const canvas = document.createElement("canvas");
-            const maxDimension = 2048;
-            const scale = Math.min(
-              1,
-              maxDimension / Math.max(image.naturalWidth, image.naturalHeight)
-            );
-            canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
-            canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
-            canvas.getContext("2d")?.drawImage(
-              image,
-              0,
-              0,
-              canvas.width,
-              canvas.height
-            );
-            const encoded = await encodeCanvas(canvas);
-            if (encoded) {
-              return {
-                dataUrl: encoded.dataUrl,
-                sourceUrl: source,
-                compression: {
-                  applied: true,
-                  method: "page-canvas-jpeg-2048",
-                  originalBytes: null,
-                  preparedBytes: encoded.bytes
-                }
-              };
-            }
-          }
-        } catch {
-          // Fall through to the background fetch.
-        }
-        try {
-          const response = (await browser.runtime.sendMessage({
-            type: "tapnow:capture-image",
-            url: source
-          })) as {
-            ok?: boolean;
-            dataUrl?: string;
-            sourceUrl?: string;
-            error?: string;
-            compression?: {
-              applied: boolean;
-              method: string;
-              originalBytes?: number | null;
-              preparedBytes?: number | null;
-            };
-          };
-          return response?.ok && response.dataUrl
-            ? {
-                dataUrl: response.dataUrl,
-                sourceUrl: response.sourceUrl || source,
-                compression: response.compression
-              }
-            : { error: response?.error || "无法读取图片。" };
-        } catch {
-          return { error: "无法读取图片。" };
-        }
-      }
-
-      async function getDraft(includeImageData = false): Promise<ReviewDraft> {
+      async function getDraft(): Promise<ReviewDraft> {
         const root = currentCanvasRoot();
+        const canvasId = companionRoute(location.href).canvasId;
+        if (!currentSelection() && root.querySelector(CANVAS_NODE_SELECTOR)) return { canvasId };
         const selectedNode = selectedCanvasNode(root, state.activeNodeId);
         const editor = selectedNode?.querySelector<ActiveField>(`${PROMPT_SELECTOR.split(", ").map(selector => `${selector} textarea, ${selector} [contenteditable=true]`).join(", ")}`) ||
           (root.querySelectorAll(`${CANVAS_NODE_SELECTOR}.selected`).length === 1
             ? root.querySelector<ActiveField>("[data-node-generation-workbench]:not([inert]) textarea, [data-node-generation-workbench]:not([inert]) [contenteditable=true]")
             : null);
-        const field =
+        const field = editor || (
           state.activeField &&
           root.contains(state.activeField) &&
-          (!selectedNode || selectedNode.contains(state.activeField) ||
-            (!nodeFor(state.activeField) && state.activeField.closest(PROMPT_SELECTOR)))
+          (selectedNode ? selectedNode.contains(state.activeField) ||
+            (state.activeNodeId === getNodeId(selectedNode) && !nodeFor(state.activeField) &&
+              state.activeField.closest(PROMPT_SELECTOR) && !state.activeField.closest("[inert]")) :
+            nodeFor(state.activeField) === state.activeNode)
             ? state.activeField
-            : editor;
+            : null);
         // TapNow's selected node is the authoritative focus. The pointer event
         // can be swallowed by a scaled image child, leaving our remembered
         // node one interaction behind.
@@ -722,7 +600,6 @@ export default defineContentScript({
         const fieldPrompt = fieldIsPrompt && field
           ? promptValue("value" in field ? field.value : field.textContent)
           : "";
-        const canvasId = companionRoute(location.href).canvasId;
         let apiSnapshot: TapNowCanvasSnapshot | null = null;
         let apiEndpoint = "";
         let apiSnapshotError = "";
@@ -906,8 +783,8 @@ export default defineContentScript({
           nodeType === "text" ? promptValue(currentNodeText) : "";
         const promptCandidates = [
           { source: "focused-node-input", value: fieldPrompt },
-          { source: "running-node-prompt", value: runningPrompt && visible(runningPrompt) ? promptValue(runningPrompt.innerText) : "" },
-          { source: "tapnow-api.node.data.prompt", value: apiPrompt },
+          { source: "running-node-prompt", value: !fieldIsPrompt && runningPrompt && visible(runningPrompt) ? promptValue(runningPrompt.innerText) : "" },
+          { source: "tapnow-api.node.data.prompt", value: fieldIsPrompt ? "" : apiPrompt },
           {
             source: "tapnow-api.node.data.text",
             value: nodeType === "text" ? apiOutputText : ""
@@ -1084,8 +961,9 @@ export default defineContentScript({
 
         const imageMaterials: NonNullable<ReviewDraft["imageMaterials"]> = [];
         const videoMaterials: NonNullable<ReviewDraft["videoMaterials"]> = [];
-        const seenImages = new Set<string>();
-        const addImageMaterial = async (candidate: {
+        let imageOverflow = false;
+        let outputOverflow = false;
+        const addImageMaterial = (candidate: {
           url: string;
           alt?: string;
           width?: number | null;
@@ -1107,10 +985,12 @@ export default defineContentScript({
             }
             return null;
           }
-          if (imageMaterials.length >= MAX_REVIEW_IMAGE_MATERIALS) return null;
-          const imageKey = imageIdentity(url);
-          if (!/^https?:\/\//i.test(url) || seenImages.has(imageKey)) return null;
-          seenImages.add(imageKey);
+          if (imageMaterials.length >= MAX_REVIEW_IMAGE_MATERIALS) {
+            if (candidate.role === "focused-node-output") outputOverflow = true;
+            else imageOverflow = true;
+            return null;
+          }
+          if (!/^https?:\/\//i.test(url)) return null;
           const material: NonNullable<
             ReviewDraft["imageMaterials"]
           >[number] = {
@@ -1124,20 +1004,13 @@ export default defineContentScript({
             sourceTitle: candidate.sourceTitle || null,
             role: candidate.role
           };
-          if (includeImageData) {
-            const captured = await captureImage(url);
-            material.dataUrl = captured.dataUrl;
-            material.captureSourceUrl = captured.sourceUrl;
-            material.captureError = captured.error;
-            material.compression = captured.compression;
-          }
           imageMaterials.push(material);
           return material;
         };
 
         const referenceMaterialIds: Array<string | null> = [];
         for (const source of referenceSources) {
-          const material = await addImageMaterial({
+          const material = addImageMaterial({
             url: source.url,
             alt: source.alt,
             width: source.width,
@@ -1150,7 +1023,7 @@ export default defineContentScript({
           referenceMaterialIds.push(material?.materialId || null);
         }
         for (const source of outputSources) {
-          await addImageMaterial({
+          addImageMaterial({
             ...source,
             sourceNodeId: nodeId,
             sourceNodeType: nodeType,
@@ -1162,7 +1035,7 @@ export default defineContentScript({
         for (const info of incomingInfos) {
           for (const media of info.media) {
             if (isVideoMaterial(media.url, info.nodeType)) {
-              await addImageMaterial({
+              addImageMaterial({
                 ...media,
                 sourceNodeId: info.id,
                 sourceNodeType: info.nodeType,
@@ -1174,9 +1047,7 @@ export default defineContentScript({
         }
         const referenceBindings = buildReferenceBindings(
           prompt,
-          referenceSources
-            .map((source) => source.info)
-            .filter((info): info is ReviewNodeInfo => Boolean(info)),
+          referenceSources.map((source) => source.info),
           referenceMaterialIds
         );
         for (const binding of referenceBindings) {
@@ -1228,6 +1099,8 @@ export default defineContentScript({
           textMaterials,
           textMaterialSources,
           imageMaterials,
+          imageOverflow,
+          outputOverflow,
           videoMaterials,
           nodeInfo: apiFocusInfo,
           incomingNodes: incomingInfos,
@@ -1266,21 +1139,30 @@ export default defineContentScript({
       ): Promise<ReviewDraft> {
         if (!draft.imageMaterials?.length) return draft;
         const imageMaterials = [];
+        let { imageOverflow, outputOverflow } = draft;
+        let chars = 0;
         for (const image of draft.imageMaterials) {
-          if (image.dataUrl) {
-            imageMaterials.push(image);
+          const captured = image.dataUrl ? { dataUrl: image.dataUrl, compression: image.compression,
+            sourceUrl: image.captureSourceUrl } : await captureImage(image.url);
+          const length = captured.dataUrl?.length || 0;
+          if (chars + length > MAX_IMAGE_DATA_URL_CHARS) {
+            // Keep the original slot so later references retain their Image N binding.
+            if (image.role === "focused-node-output") outputOverflow = true;
+            else imageOverflow = true;
+            imageMaterials.push({ ...image, dataUrl: undefined, captureError: "超出图片预算" });
             continue;
           }
-          const captured = await captureImage(image.url);
+          chars += length;
           imageMaterials.push({
             ...image,
+            version: captured.dataUrl ? await digest(captured.dataUrl) : undefined,
             dataUrl: captured.dataUrl,
             captureSourceUrl: captured.sourceUrl,
             captureError: captured.error,
             compression: captured.compression
           });
         }
-        return { ...draft, imageMaterials };
+        return { ...draft, imageMaterials, imageOverflow, outputOverflow };
       }
 
       function escapeHtml(value: unknown): string {
@@ -1307,24 +1189,19 @@ export default defineContentScript({
         llmCalled = false,
         requestDiagnostics: LlmRequestDiagnostics | null = null
       ) {
-        const issues = [...local.issues, ...(llm?.issues || [])];
-        const issueHtml = issues.length
-          ? issues.map((issue) => `
+        const renderIssues = (issues: LocalReview["issues"]) => issues.map((issue) => `
               <div class="issue ${issue.severity}">
                 <strong>${escapeHtml(issue.title)}</strong>
                 <span>${escapeHtml(issue.detail)}</span>
-              </div>`).join("")
-          : `<div class="issue allow"><strong>未发现问题</strong><span>本地规则检查通过。</span></div>`;
-        const suggestions = [...local.suggestions, ...(llm?.suggestions || [])];
-        const suggestionsHtml = suggestions.length
-          ? `<div class="label">建议</div>${[...new Set(suggestions)]
-              .map((item) => `<div class="suggestion">• ${escapeHtml(item)}</div>`)
-              .join("")}`
-          : "";
+              </div>`).join("");
+        const renderSuggestions = (items: string[]) => [...new Set(items)]
+          .map(item => `<div class="suggestion">${escapeHtml(item)}</div>`).join("");
+        const previous = !llm && previousReview?.identity === draftIdentity(draft) ? previousReview.result : null;
+        const advice = llm || previous;
         const llmHtml = llm
-          ? `<div class="llm"><div class="label">LLM 审阅 · ${escapeHtml(llm.model)}</div><div class="context">${escapeHtml(llm.summary)}</div></div>`
+          ? `<div class="llm"><div class="label">${llm.teamReview ? "GYZ 团队审阅" : "LLM 审阅"} · ${escapeHtml(llm.model)}${llm.teamReview ? " · high" : ""}</div><div class="context">${escapeHtml(llm.summary)}</div></div>`
           : llmError
-            ? `<div class="llm"><div class="label">LLM 审阅</div><div class="issue"><strong>调用失败</strong><span>${escapeHtml(llmError)}</span></div></div>`
+            ? `<div class="llm"><div class="label">LLM 审阅</div><div class="issue"><strong>${llmCalled ? "调用失败" : "未发起审阅"}</strong><span>${escapeHtml(llmError)}</span></div></div>`
             : "";
         const imageCount = draft.imageMaterials?.length || 0;
         const referenceImageCount =
@@ -1336,16 +1213,14 @@ export default defineContentScript({
             (image) => image.role === "focused-node-output"
           ).length || 0;
         const uploadable =
-          draft.imageMaterials?.filter(
-            (image) =>
-              Boolean(image.dataUrl) && image.role !== "focused-node-output"
-          ).length || 0;
+          draft.imageMaterials?.filter(image => image.dataUrl).length || 0;
         const selectedImageIds = new Set(
-          selectPreparedImages(draft.imageMaterials || []).map(
+          selectPreparedImages((draft.imageMaterials || []).filter(image => state.settings.llmIncludeImages &&
+            (!llm || llm.teamReview || image.role !== "focused-node-output"))).map(
             ({ image }) => image.materialId
           )
         );
-        const payloadStats = reviewPayloadStats(
+        const payloadStats = llm?.requestStats || reviewPayloadStats(
           draft,
           state.settings.llmIncludeImages
         );
@@ -1361,15 +1236,21 @@ export default defineContentScript({
             ? `文字 ${draft.textMaterials?.length || 0} 项 · 图片 ${imageCount} 项（引用 ${referenceImageCount}，产物 ${outputImageCount}） · 可发送图片 ${payloadStats.sentCount} 项 · ${formatBytes(payloadStats.sentImageBytes)}`
             : `文字 ${draft.textMaterials?.length || 0} 项 · 图片 ${imageCount} 项（引用 ${referenceImageCount}，产物 ${outputImageCount}） · 正在检查图片可发送性`
           : `文字 ${draft.textMaterials?.length || 0} 项 · 图片 ${imageCount} 项（引用 ${referenceImageCount}，产物 ${outputImageCount}） · 图片发送未开启`;
+        const missingReferences = (draft.imageMaterials || [])
+          .filter(image => image.role === "upstream-reference" && !selectedImageIds.has(image.materialId))
+          .map(image => `${image.materialId} ${image.captureError === "超出图片预算" ? "超出预算" : "读取失败"}，未发送。`)
+          .join("");
         const imageNotice = state.settings.llmIncludeImages
-          ? requestDiagnostics?.phase === "started"
-            ? `正在请求 LLM 审阅，已等待 ${Math.floor(
+          ? llm ? `已发送 ${payloadStats.sentCount} 张图片。${missingReferences}${draft.imageOverflow && !missingReferences ? "超过数量上限的参考图未发送。" : ""}${(outputImageCount || draft.outputOverflow) && !llm.teamReview ? "当前审阅范围仅含参考图，已有结果未发送，无法评价。" : ""}`
+            : draft.imageOverflow || draft.outputOverflow ? "图片超出审阅预算，请减少素材后重试。"
+            : requestDiagnostics?.phase === "started"
+            ? `${reviewStage || "正在请求 LLM 审阅"}，已等待 ${Math.floor(
                 (requestDiagnostics.durationMs || 0) / 1000
               )} 秒；请求仍在处理中。`
             : imagePreparationAttempted
             ? `${captureErrors.length ? captureErrors.join(" ") + " " : ""}图片仅在本地完成预检；点击“检测”才会按总请求预算发送。${payloadStats.omittedCount ? ` 有 ${payloadStats.omittedCount} 项因预算未发送。` : ""}`
             : "正在本地准备图片；此过程不会调用 LLM。"
-          : "点击“检测”才会调用 LLM；当前未开启图片发送，只传图片元数据。";
+          : "图片发送已关闭，本次只审阅文字。";
         const videoNotice = draft.videoMaterials?.length ? `视频 ${draft.videoMaterials.length} 项 · ${state.settings.llmIncludeImages ? "采样画面与音轨" : "画面发送已关闭"}` : "";
         const debugInfo = {
           creativeMemory: draft.creativeMemory || { status: "not_requested", references: [] },
@@ -1406,13 +1287,14 @@ export default defineContentScript({
             captureSourceUrl: image.captureSourceUrl || null,
             prepared: Boolean(image.dataUrl),
             selectedForRequest: selectedImageIds.has(image.materialId),
-            preparedBytes: image.dataUrl
-              ? Math.round((image.dataUrl.length * 3) / 4)
-              : 0,
+            version: image.version,
+            preparedBytes: image.compression?.preparedBytes || 0,
+            sentBytes: llm && selectedImageIds.has(image.materialId) ? image.compression?.preparedBytes : 0,
+            sentDimensions: llm && selectedImageIds.has(image.materialId)
+              ? [image.compression?.preparedWidth, image.compression?.preparedHeight] : null,
             compression: image.compression
               ? {
-                  applied: image.compression.applied,
-                  method: image.compression.method,
+                  ...image.compression,
                   originalBytes: image.compression.originalBytes ?? null,
                   preparedBytes:
                     image.compression.preparedBytes ??
@@ -1447,6 +1329,8 @@ export default defineContentScript({
             llmPrompt: state.settings.llmPrompt
           },
           request: {
+            budget: { requestBytes: MAX_REVIEW_REQUEST_BYTES, imageDataUrlChars: MAX_IMAGE_DATA_URL_CHARS,
+              singleImageBytes: MAX_SINGLE_IMAGE_BYTES, contextTextChars: MAX_REVIEW_TEXT_CHARS },
             called: llmCalled,
             endpoint:
               state.settings.llmProtocol === "responses"
@@ -1484,6 +1368,14 @@ export default defineContentScript({
         };
 
         body.innerHTML = `
+          ${llmHtml}
+          ${previous ? `<div class="label">当前稿件 · 上次成功审阅</div><div class="context">${escapeHtml(previous.summary)}</div>` : ""}
+          ${advice ? renderIssues(advice.issues) + renderSuggestions(advice.suggestions) : ""}
+          ${llm ? creativeMemoryMarkup(draft.creativeMemory) : ""}
+          ${draft.creativeMemory?.status === "unavailable" ? `<div class="notice">${llm?.teamReview ? "本次未使用 GYZ 团队经验" : "经验召回暂不可用"}，仅依据节点素材审阅。可重新检测。</div>` : ""}
+          <div class="notice review-status">${escapeHtml(imageNotice)}</div>
+          <div class="feedback-anchor"></div>
+          ${local.issues.length ? `<div class="label">本地规则</div>${renderIssues(local.issues)}${renderSuggestions(local.suggestions)}` : ""}
           <div class="meta">画布：${escapeHtml(draft.canvasId || "未识别")}<br>节点：${escapeHtml(draft.nodeId || "未识别")}<br>来源：${escapeHtml(draft.source || "页面")}</div>
           <div class="label">当前输入</div>
           <div class="prompt">${escapeHtml(draft.prompt || "未检测到当前节点文字输入")}</div>
@@ -1492,31 +1384,119 @@ export default defineContentScript({
           <div class="label">素材</div>
           <div class="materials">${materialSummary}</div>
           ${videoNotice ? `<div class="notice">${escapeHtml(videoNotice)}</div>` : ""}
-          <div class="label">检查结果</div>
-          ${issueHtml}
-          ${llmHtml}
-          ${creativeMemoryMarkup(draft.creativeMemory)}
-          ${suggestionsHtml}
-          <div class="notice">${imageNotice}</div>
           <details class="debug">
             <summary>开发者信息</summary>
             <pre>${escapeHtml(JSON.stringify(debugInfo, null, 2))}</pre>
           </details>
         `;
-        console.info("[TapNow Companion] panel", debugInfo);
+      }
+
+      async function currentDraft(original: ReviewDraft) {
+        const draft = await getDraft();
+        return state.settings.llmIncludeImages && original.imageMaterials?.some(i => i.version)
+          ? prepareDraftImages(draft) : draft;
+      }
+
+      // Revalidate after slow recall/permission checks, just before a trusted POST.
+      async function sendBoundMessage(draft: ReviewDraft, sequence: number, message: { clientRequestId: string; type: string; [key: string]: unknown }) {
+        const verify = (request: any, _sender: unknown, respond: (value: { ok: boolean }) => void) => {
+          if (request?.type !== "tapnow:verify-review" || request.clientRequestId !== message.clientRequestId) return false;
+          if (sequence !== state.reviewSequence || !matchesSelection(draft)) {
+            respond({ ok: false });
+            return false;
+          }
+          void currentDraft(draft).then(current => respond({ ok: sequence === state.reviewSequence &&
+            matchesSelection(draft) && draftIdentity(current) === draftIdentity(draft) }), () => respond({ ok: false }));
+          return true;
+        };
+        browser.runtime.onMessage.addListener(verify);
+        try { return await browser.runtime.sendMessage({ ...message, draft }); }
+        finally { browser.runtime.onMessage.removeListener?.(verify); }
+      }
+
+      function showFeedback(draft: ReviewDraft, response: LlmResponse, sequence: number) {
+        const { ticket, feedbackNotice } = response;
+        const anchor = body.querySelector(".feedback-anchor")!;
+        if (!ticket) {
+          if (feedbackNotice) anchor.insertAdjacentHTML("beforebegin", `<div class="notice">${escapeHtml(feedbackNotice)}</div>`);
+          return;
+        }
+        const form = document.createElement("form");
+        form.className = "feedback";
+        form.innerHTML = `<label>对这次建议的团队反馈<textarea rows="3" maxlength="2000" placeholder="哪里需要调整？"></textarea></label>
+          <div class="notice">本次目标、${draft.imageMaterials?.length} 张图、原审阅和反馈将提交给 Private ACU 评估，可能成为 GYZ 团队共享经验。仅提交可共享的团队素材和反馈。</div>
+          <div class="feedback-actions"><button type="reset">清空</button><button type="submit" class="primary">提交反馈</button></div>
+          <div role="status" aria-live="polite"></div>`;
+        anchor.before(form);
+        const field = form.querySelector("textarea")!;
+        const submit = form.querySelector<HTMLButtonElement>("[type=submit]")!;
+        const status = form.querySelector<HTMLElement>("[role=status]")!;
+        const reset = form.querySelector<HTMLButtonElement>("[type=reset]")!;
+        const sent = new Set<string>();
+        let attempt = { text: "", id: "" };
+        function refresh() {
+          submit.disabled = !field.value.trim() || sent.has(field.value.trim());
+          submit.textContent = attempt.text === field.value.trim() && !sent.has(attempt.text) && attempt.id
+            ? "重试提交" : sent.size ? "更新反馈" : "提交反馈";
+          submit.prepend(createElement(Send));
+        }
+        field.oninput = () => { status.textContent = ""; delete status.dataset.done; refresh(); };
+        form.onreset = () => { field.value = ""; status.textContent = ""; refresh(); };
+        refresh();
+        // Only a real gesture can submit. The host page can see the open shadow DOM.
+        form.onsubmit = event => event.preventDefault();
+        submit.onclick = async event => {
+          event.preventDefault();
+          const text = field.value.trim();
+          if (!event.isTrusted || submit.disabled || !text || sent.has(text)) return;
+          field.disabled = reset.disabled = submit.disabled = true;
+          delete status.dataset.done;
+          status.textContent = "正在核对原图和目标…";
+          try {
+            const current = await currentDraft(draft);
+            if (sequence !== state.reviewSequence || !form.isConnected) return;
+            if (!matchesSelection(draft) || draftIdentity(current) !== draftIdentity(draft)) {
+              status.textContent = "输入或素材已变化，未提交反馈。请重新审阅。";
+              return;
+            }
+            if (attempt.text !== text) attempt = { text, id: crypto.randomUUID() };
+            status.textContent = "正在提交 GYZ 团队反馈…";
+            const reply = await sendBoundMessage(draft, sequence, { type: "tapnow:review-feedback", ticket, clientRequestId: crypto.randomUUID(),
+              text, feedbackId: attempt.id });
+            if (sequence !== state.reviewSequence || !form.isConnected) return;
+            if (!reply?.ok) {
+              status.textContent = reply?.error || "未能确认提交，请重试。";
+              return;
+            }
+            sent.add(text);
+            status.textContent = "反馈已提交评估，尚未确认写入 GYZ 团队经验。";
+          } catch {
+            status.textContent = "未能确认提交，请检查连接后重试。";
+          } finally {
+            status.dataset.done = "true";
+            field.disabled = reset.disabled = false;
+            refresh();
+          }
+        };
       }
 
       async function sendLlmReview(
         draft: ReviewDraft,
-        clientRequestId: string
+        clientRequestId: string,
+        sequence: number
       ): Promise<LlmResponse> {
-        const timeoutMs = LLM_REQUEST_TIMEOUT_MS + (draft.videoMaterials?.length ? 235_000 : 53_000);
+        const timeoutMs = IMAGE_REVIEW_TIMEOUT_MS;
+        const progress = (message: any) => {
+          if (sequence === state.reviewSequence && message?.type === "tapnow:review-progress" && message.clientRequestId === clientRequestId) {
+            reviewStage = message.stage;
+          }
+        };
+        browser.runtime.onMessage.addListener(progress);
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
           return await Promise.race([
-            browser.runtime.sendMessage({
+            sendBoundMessage(draft, sequence, {
               type: "tapnow:llm-review",
-              draft,
               clientRequestId
             }) as Promise<LlmResponse>,
             new Promise<LlmResponse>((_, reject) => {
@@ -1528,6 +1508,8 @@ export default defineContentScript({
           ]);
         } finally {
           if (timer) clearTimeout(timer);
+          browser.runtime.onMessage.removeListener?.(progress);
+          if (sequence === state.reviewSequence) reviewStage = "";
         }
       }
 
@@ -1572,19 +1554,22 @@ export default defineContentScript({
 
       async function openPanel() {
         updateRoute();
+        if (!panel.classList.contains("hidden") && state.lastDraft && matchesSelection(state.lastDraft)) return;
+        closePanel();
         const sequence = ++state.reviewSequence;
         const canvas = companionRoute(location.href).canvasId;
-        const draft = await getDraft(false);
+        const draft = await getDraft();
         if (sequence !== state.reviewSequence || canvas !== companionRoute(location.href).canvasId) return;
+        if (currentSelection() && !matchesSelection(draft)) return;
         state.lastDraft = draft;
-        console.info("[TapNow Companion] local draft", {
-          ...draft,
-          imageMaterials: (draft.imageMaterials || []).map((image) => ({
-            ...image,
-            dataUrl: image.dataUrl ? `[${image.dataUrl.length} chars]` : undefined
-          }))
-        });
         panel.classList.remove("hidden");
+        detectButton.disabled = !matchesSelection(draft);
+        if (detectButton.disabled) {
+          render(draft, reviewDraft(draft, state.settings), null, "请先选中一个当前画布节点。", false);
+          return;
+        }
+        selectionObserver.observe(document.documentElement, { subtree: true, childList: true, attributes: true,
+          attributeFilter: ["class", "data-id", "data-canvas-active"] });
         render(draft, reviewDraft(draft, state.settings));
         if (
           state.settings.llmIncludeImages &&
@@ -1608,30 +1593,23 @@ export default defineContentScript({
       }
 
       async function detect() {
+        if (!state.lastDraft || !matchesSelection(state.lastDraft)) { closePanel(); return; }
         detectButton.disabled = true;
         const sequence = ++state.reviewSequence;
         const canvas = companionRoute(location.href).canvasId;
         const prepareImages = state.settings.llmIncludeImages;
-        const baseDraft = await getDraft(false);
+        const baseDraft = await getDraft();
         const draft = prepareImages
           ? await prepareDraftImages(baseDraft)
           : baseDraft;
-        if (sequence !== state.reviewSequence || canvas !== companionRoute(location.href).canvasId) {
-          detectButton.disabled = false;
+        if (sequence !== state.reviewSequence) return;
+        if (canvas !== companionRoute(location.href).canvasId || !matchesSelection(draft)) {
+          closePanel();
           return;
         }
+        if (previousReview?.identity !== draftIdentity(draft)) previousReview = null;
         state.lastDraft = draft;
         const local = reviewDraft(draft, state.settings);
-        console.info("[TapNow Companion] detect request", {
-          draft: {
-            ...draft,
-            imageMaterials: (draft.imageMaterials || []).map((image) => ({
-              ...image,
-              dataUrl: image.dataUrl ? `[${image.dataUrl.length} chars]` : undefined
-            }))
-          },
-          local
-        });
         panel.classList.remove("hidden");
         render(draft, local, null, "", prepareImages);
         if (!state.settings.llmEnabled) {
@@ -1645,10 +1623,6 @@ export default defineContentScript({
           detectButton.disabled = false;
           return;
         }
-        body.insertAdjacentHTML(
-          "beforeend",
-          `<div class="notice">正在请求 LLM 审阅...</div>`
-        );
         const started = startedDiagnostics();
         render(draft, local, null, "", prepareImages, false, started);
         const clientRequestId = crypto.randomUUID();
@@ -1671,7 +1645,8 @@ export default defineContentScript({
         };
         state.pendingTimer = setInterval(refreshPendingState, 1_000);
         try {
-          const response = await sendLlmReview(draft, clientRequestId);
+          const response = await sendLlmReview(draft, clientRequestId, sequence);
+          if (sequence !== state.reviewSequence) return;
           if (response?.creativeMemory) draft.creativeMemory = parseCreativeMemory(response.creativeMemory);
           if (Array.isArray(response?.videoEvidence)) {
             for (const video of draft.videoMaterials || []) {
@@ -1687,11 +1662,9 @@ export default defineContentScript({
               }
             }
           }
-          const current = await getDraft(false);
-          if (current.nodeId !== draft.nodeId || current.canvasId !== draft.canvasId ||
-              current.prompt !== draft.prompt || JSON.stringify(current.referenceBindings) !== JSON.stringify(draft.referenceBindings) ||
-              JSON.stringify(current.imageMaterials?.map(i => i.url)) !== JSON.stringify(draft.imageMaterials?.map(i => i.url)) ||
-              videoDraftIdentity(current) !== videoDraftIdentity(draft)) {
+          if (sequence !== state.reviewSequence) return;
+          const current = await currentDraft(draft);
+          if (!matchesSelection(draft) || draftIdentity(current) !== draftIdentity(draft)) {
             if (sequence === state.reviewSequence) render(current, reviewDraft(current, state.settings), null, "输入或素材已变化，请重新审阅。", false);
             return;
           }
@@ -1706,16 +1679,18 @@ export default defineContentScript({
                 }
               : null);
           if (sequence === state.reviewSequence) {
+            if (response?.ok && response.result) previousReview = { identity: draftIdentity(draft), result: response.result };
             render(
               draft,
               local,
               response?.ok ? response.result || null : null,
               response?.error || "",
               prepareImages,
-              true,
+              !response?.skipped,
               responseDiagnostics
             );
-            console.info("[TapNow Companion] LLM result", response);
+            body.scrollTop = 0;
+            if (response?.ok && response.result) showFeedback(draft, response, sequence);
           }
         } catch (error) {
           if (sequence === state.reviewSequence) {
@@ -1744,16 +1719,22 @@ export default defineContentScript({
             );
           }
         } finally {
-          if (state.pendingTimer) {
+          if (sequence === state.reviewSequence && state.pendingTimer) {
             clearInterval(state.pendingTimer);
             state.pendingTimer = null;
           }
-          detectButton.disabled = false;
+          if (sequence === state.reviewSequence) detectButton.disabled = false;
         }
       }
 
       function closePanel() {
+        selectionObserver.disconnect();
+        previousReview = null;
+        reviewStage = "";
+        detectButton.disabled = false;
         panel.classList.add("hidden");
+        body.replaceChildren();
+        state.lastDraft = null;
         state.reviewSequence++;
         if (state.pendingTimer) {
           clearInterval(state.pendingTimer);
@@ -1833,12 +1814,12 @@ export default defineContentScript({
           state.lastDraft = null;
           state.reviewSequence++;
           launcher.disabled = !canvas;
-          launcher.title = canvas ? "审阅当前聚焦节点" : "进入具体画布后可使用副驾驶";
+          launcher.title = canvas ? "审阅当前聚焦节点" : "请先进入具体画布";
           host.style.display = workspace ? "" : "none";
         }
       };
       updateRoute();
-      detectButton.addEventListener("click", () => void detect());
+      detectButton.addEventListener("click", event => { if (event.isTrusted) void detect(); });
 
       if (!workrally) document.addEventListener("focusin", (event) => {
         rememberActive(event.target as Element | null);

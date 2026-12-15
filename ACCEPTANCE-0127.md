@@ -1,7 +1,7 @@
 # TapNow 0.1.27 video reading
 
 Adds current/upstream video material collection and read-only visual review via
-the independent self-contained acu-video-mcp 0.1.0 native host. No Magpie patch,
+the independent self-contained acu-video-mcp 0.1.0 native host. No ACU内核 patch,
 private kernel API, Runtime decoder, extra provider Key or paid setup probe.
 
 92 tests pass, npm audit reports zero vulnerabilities, both ZIP editions build

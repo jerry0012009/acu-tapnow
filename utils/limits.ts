@@ -20,11 +20,19 @@ export const MAX_REVIEW_IMAGE_MATERIALS = 32;
 // retries before returning the final Responses event. Keep the client deadline
 // above the observed production latency while still guaranteeing termination.
 export const LLM_REQUEST_TIMEOUT_MS = 300_000;
+export const IMAGE_REVIEW_TIMEOUT_MS = 675_000;
+
+// Keep the original page deadline. Reserve the last ten seconds for delivery.
+export function remainingTeamReviewMs(startedAt: number, now = Date.now()) {
+  const remaining = IMAGE_REVIEW_TIMEOUT_MS - 10_000 - (now - startedAt);
+  if (remaining < 1_000) throw new Error("团队审阅已超时，请重新检测。");
+  return Math.min(LLM_REQUEST_TIMEOUT_MS, remaining);
+}
 
 export function dataUrlByteLength(dataUrl: string): number {
   const comma = dataUrl.indexOf(",");
   const payload = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
-  return Math.floor((payload.replace(/\s/g, "").length * 3) / 4);
+  return Math.floor((payload.replace(/[\s=]/g, "").length * 3) / 4);
 }
 
 export function selectPreparedImageUrls(
@@ -47,7 +55,6 @@ export function selectPreparedImages<
   for (const [index, image] of images
     .slice(0, MAX_REVIEW_IMAGE_MATERIALS)
     .entries()) {
-    if (image.role === "focused-node-output") continue;
     const dataUrl = image.dataUrl;
     if (!dataUrl || !/^data:image\//i.test(dataUrl)) continue;
     if (usedChars + dataUrl.length > MAX_IMAGE_DATA_URL_CHARS) continue;
@@ -62,8 +69,6 @@ export function preparedImageStats(
   images: Array<{ dataUrl?: string; role?: string }> = []
 ) {
   const prepared = images
-    .slice(0, MAX_REVIEW_IMAGE_MATERIALS)
-    .filter((image) => image.role !== "focused-node-output")
     .map((image) => image.dataUrl)
     .filter(
       (dataUrl): dataUrl is string =>

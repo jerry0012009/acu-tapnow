@@ -1,65 +1,16 @@
 import { browser, type Browser } from "wxt/browser";
 import { defineBackground } from "wxt/utils/define-background";
 import { loadCompanionSettings } from "../utils/companion-settings";
-import { LlmRequestError, reviewWithLlm } from "../utils/llm";
-import { MAX_SINGLE_IMAGE_BYTES } from "../utils/limits";
+import { checkReviewImages, LlmRequestError, reviewWithLlm, TAPNOW_PREFIX } from "../utils/llm";
+import { accountBinding, feedbackLimit, learnablePrompt, observeImages, submitFeedback, videoTeam, type ReviewTicket } from "../utils/visual-review";
+import { ASTRA, hasReviewContent, type ReviewDraft } from "../utils/reviewer";
+import { prepareOriginal } from "../utils/review-image";
 import { messageListener } from "../utils/messages";
 import { TAPNOW_INTERNATIONAL_ORIGIN, tapnowOrigin } from "../utils/tapnow-site";
 import { prepareVideoMaterials } from "../utils/video";
 import { normalizeAcuEndpoint } from "../utils/acu-endpoint";
 import { parseCreativeMemory } from "../utils/creative-memory";
-
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = "";
-  const chunkSize = 0x8000;
-  for (let index = 0; index < bytes.length; index += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(index, index + chunkSize));
-  }
-  return btoa(binary);
-}
-
-async function compressImage(
-  bytes: Uint8Array,
-  contentType: string
-): Promise<{ bytes: Uint8Array; method: string } | null> {
-  try {
-    const bitmap = await createImageBitmap(
-      new Blob([bytes.slice()], { type: contentType })
-    );
-    const maxDimension = 2048;
-    const scale = Math.min(
-      1,
-      maxDimension / Math.max(bitmap.width, bitmap.height)
-    );
-    const canvas = new OffscreenCanvas(
-      Math.max(1, Math.round(bitmap.width * scale)),
-      Math.max(1, Math.round(bitmap.height * scale))
-    );
-    canvas.getContext("2d")?.drawImage(
-      bitmap,
-      0,
-      0,
-      canvas.width,
-      canvas.height
-    );
-    bitmap.close();
-    for (const quality of [0.82, 0.68, 0.52]) {
-      const output = await canvas.convertToBlob({
-        type: "image/jpeg",
-        quality
-      });
-      if (output.size <= MAX_SINGLE_IMAGE_BYTES) {
-        return {
-          bytes: new Uint8Array(await output.arrayBuffer()),
-          method: `offscreen-canvas-jpeg-${maxDimension}`
-        };
-      }
-    }
-  } catch {
-    // Some browsers cannot decode or re-encode a remote media format in a worker.
-  }
-  return null;
-}
+import { remainingTeamReviewMs } from "../utils/limits";
 
 export default defineBackground(() => {
   browser.runtime.onInstalled?.addListener(details => {
@@ -74,7 +25,7 @@ export default defineBackground(() => {
     return true;
   });
   browser.runtime.onMessage.addListener(messageListener<Browser.runtime.MessageSender>([
-    "tapnow:capture-image", "tapnow:llm-review"
+    "tapnow:capture-image", "tapnow:llm-review", "tapnow:review-feedback"
   ], async (message, sender) => {
     if (message?.type === "tapnow:capture-image") {
       try {
@@ -101,6 +52,7 @@ export default defineBackground(() => {
           sourceUrl = candidate.toString();
           try {
             const candidateResponse = await fetch(candidate, {
+              cache: "no-store", signal: AbortSignal.timeout(20_000),
               headers: { Referer: `${tapnowOrigin(sender.url) || TAPNOW_INTERNATIONAL_ORIGIN}/` }
             });
             if (candidateResponse.ok) {
@@ -115,42 +67,8 @@ export default defineBackground(() => {
         if (!response) {
           return { ok: false, error: lastError || "图片请求失败。" };
         }
-        const contentType = response.headers.get("content-type") || "image/jpeg";
-        if (!contentType.startsWith("image/")) {
-          return { ok: false, error: "媒体响应不是图片。" };
-        }
-        const bytes = new Uint8Array(await response.arrayBuffer());
-        if (bytes.length > MAX_SINGLE_IMAGE_BYTES) {
-          const compressed = await compressImage(bytes, contentType);
-          if (!compressed) {
-            return {
-            ok: false,
-            error: `原图超过 ${MAX_SINGLE_IMAGE_BYTES / 1_000_000} MB，压缩后仍无法控制在发送上限内。`
-            };
-          }
-          return {
-            ok: true,
-            sourceUrl,
-            dataUrl: `data:image/jpeg;base64,${bytesToBase64(compressed.bytes)}`,
-            compression: {
-              applied: true,
-              method: compressed.method,
-              originalBytes: bytes.length,
-              preparedBytes: compressed.bytes.length
-            }
-          };
-        }
-        return {
-          ok: true,
-          sourceUrl,
-          dataUrl: `data:${contentType.split(";")[0]};base64,${bytesToBase64(bytes)}`,
-          compression: {
-            applied: false,
-            method: "original",
-            originalBytes: bytes.length,
-            preparedBytes: bytes.length
-          }
-        };
+        const image = await prepareOriginal(await response.blob(), sourceUrl);
+        return { ok: Boolean(image.dataUrl), ...image };
       } catch (error) {
         return {
           ok: false,
@@ -159,15 +77,59 @@ export default defineBackground(() => {
       }
     }
 
-    if (message?.type !== "tapnow:llm-review") return undefined;
-
     const { settings, apiKey } = await loadCompanionSettings(browser.storage);
+    const verifyCurrent = async () => {
+      if (!sender.tab?.id || !tapnowOrigin(sender.url) || !message.clientRequestId) throw new Error("无法核对当前选区，未提交。");
+      const latest = await loadCompanionSettings(browser.storage);
+      if (latest.apiKey !== apiKey || JSON.stringify(latest.settings) !== JSON.stringify(settings)) {
+        throw new Error("审阅配置或账号已变化，请重新审阅。");
+      }
+      const current = await browser.tabs.sendMessage(sender.tab.id, {
+        type: "tapnow:verify-review", clientRequestId: message.clientRequestId
+      }, { frameId: sender.frameId }).catch(() => null);
+      if (!current?.ok) throw new Error("输入或素材已变化，请重新审阅。");
+    };
+    if (message.type === "tapnow:review-feedback") {
+      if (!tapnowOrigin(sender.url) || !sender.tab) return { ok: false, error: "反馈来源无效。" };
+      await submitFeedback(settings, apiKey, message.draft, message.ticket, message.feedbackId, message.text, verifyCurrent);
+      return { ok: true };
+    }
+    if (!apiKey) return { ok: false, error: "尚未配置 API Key。" };
     if (!settings.llmEnabled) {
       return { ok: false, error: "LLM 审阅未启用。" };
     }
 
-    let draft = message.draft;
+    const startedAt = Date.now();
+    let progressTimer: ReturnType<typeof setInterval> | undefined;
+    let stage = "正在查看原图";
+    const reportProgress = () => {
+      if (sender.tab?.id == null) return;
+      void browser.tabs.sendMessage(sender.tab.id, {
+        type: "tapnow:review-progress", clientRequestId: message.clientRequestId, stage
+      }, { frameId: sender.frameId }).catch(() => undefined);
+    };
+    let draft: ReviewDraft = message.draft;
     try {
+      let accessNotice = "";
+      const hasMedia = settings.llmIncludeImages && Boolean(draft.imageMaterials?.length || draft.videoMaterials?.length);
+      const team = sender.tab?.id && tapnowOrigin(sender.url) && draft.nodeId && (hasMedia || hasReviewContent(draft, false))
+        ? await videoTeam(settings, apiKey, reason => {
+            accessNotice = `${reason}，本次按普通设置审阅，不提供团队反馈。可重新检测。`;
+          }, !hasMedia) : null;
+      const staticImages = settings.llmIncludeImages && draft.imageMaterials?.length && !draft.videoMaterials?.length;
+      // The legacy path only sends references. Never expand its billable media set.
+      if (team) {
+        if (!settings.llmIncludeImages) draft = { ...draft, imageMaterials: [], videoMaterials: [], referenceBindings: [] };
+        checkReviewImages(draft, settings.llmIncludeImages);
+      } else {
+        draft = { ...draft, outputOverflow: false,
+          imageMaterials: draft.imageMaterials?.filter(image => image.role !== "focused-node-output") };
+      }
+      const usableMedia = draft.videoMaterials?.length || draft.imageMaterials?.some(image => image.dataUrl);
+      if (!hasReviewContent(draft, settings.llmIncludeImages && Boolean(usableMedia))) {
+        const outputExcluded = message.draft.imageMaterials?.some((image: { role: string }) => image.role === "focused-node-output");
+        return { ok: false, skipped: true, error: `${accessNotice}${outputExcluded ? "已有结果未发送。" : ""}没有足够的可审内容，未调用模型。请补充创作目标或提供可发送的素材。` };
+      }
       if (draft.videoMaterials?.length && settings.llmIncludeImages) {
         draft = await prepareVideoMaterials(draft, browser.runtime, {
           baseUrl: settings.llmBaseUrl, apiKey, model: "gemini-3.5-flash-lite"
@@ -175,14 +137,27 @@ export default defineBackground(() => {
       }
       let memoryBase = "";
       try { memoryBase = normalizeAcuEndpoint(settings.llmBaseUrl); } catch { /* Non-ACU providers do not have ACU memory. */ }
+      const reviewId = team ? crypto.randomUUID() : undefined;
+      if (team) {
+        if (!staticImages) stage = "正在检索 GYZ 团队经验";
+        // A live MV3 extension message resets the idle timer while the server is busy.
+        reportProgress();
+        progressTimer = setInterval(reportProgress, 20_000);
+      }
       if (memoryBase) {
         try {
+          if (reviewId && staticImages) {
+            draft.visualFacts = await observeImages(draft, settings, apiKey, reviewId);
+            stage = "正在检索 GYZ 团队经验";
+            reportProgress();
+          }
           const response = await fetch(`${memoryBase.replace(/\/$/, "")}/private-acu/creative-assist`, {
-            method: "POST",
+            method: "POST", redirect: "error", credentials: "omit",
             headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-            signal: AbortSignal.timeout(48_000),
+            signal: AbortSignal.timeout(team ? 190_000 : 48_000),
             body: JSON.stringify({ mode: "review", prompt: String(draft.prompt || ""),
-              context: JSON.stringify({ canvasId: draft.canvasId, nodeId: draft.nodeId,
+              context: (team ? TAPNOW_PREFIX : "") + JSON.stringify({ canvasId: draft.canvasId, nodeId: draft.nodeId,
+                model_visual_observations_not_user_preferences: draft.visualFacts,
                 upstream: draft.upstreamSummary, referenceBindings: draft.referenceBindings }).slice(0, 60_000) })
           });
           if (!response.ok) throw new Error("Creative memory unavailable");
@@ -192,15 +167,36 @@ export default defineBackground(() => {
           draft = { ...draft, creativeMemory: { status: "unavailable", supplement: "", references: [] } };
         }
       }
+      if (team) {
+        stage = draft.creativeMemory?.status === "unavailable"
+          ? "团队经验暂不可用，正在仅依据节点素材审阅" : "正在生成审阅建议";
+        reportProgress();
+      }
+      const binding = reviewId && team?.canWrite ? await accountBinding(reviewId, settings, apiKey) : "";
+      if (team) await verifyCurrent();
+      let ticket: ReviewTicket | undefined;
+      let feedbackNotice = team && !team.canWrite ? "GYZ 团队经验只读，当前账号无反馈权限。" : accessNotice;
       const result = await reviewWithLlm(draft, {
         apiKey,
         includeImages: settings.llmIncludeImages,
         prompt: settings.llmPrompt,
-        protocol: settings.llmProtocol,
-        model: settings.llmModel,
-        baseUrl: settings.llmBaseUrl
+        protocol: team ? "responses" : settings.llmProtocol,
+        model: team ? ASTRA : settings.llmModel,
+        baseUrl: team ? memoryBase : settings.llmBaseUrl
       }, {
-        clientRequestId: String(message.clientRequestId || "")
+        clientRequestId: String(message.clientRequestId || ""), reviewId,
+        learnPrompt: team?.canWrite === true && learnablePrompt(draft, settings.llmIncludeImages),
+        timeoutMs: team ? remainingTeamReviewMs(startedAt) : undefined,
+        onReviewed(assistant, headers) {
+          if (!team?.canWrite || !reviewId || !staticImages) return;
+          const requestId = headers.get("X-ACU-TapNow-Review");
+          if (!requestId || headers.get("X-ACU-TapNow-Feedback") !== "gyz_v1") {
+            feedbackNotice = "当前服务未确认 GYZ 团队反馈能力，反馈不可用。";
+            return;
+          }
+          feedbackNotice = feedbackLimit(draft, assistant);
+          if (!feedbackNotice) ticket = { reviewId, requestId, assistant, binding };
+        }
       });
       for (const video of draft.videoMaterials || []) {
         if (video.error) result.suggestions.push(`${video.materialId} 未读取：${video.error}`);
@@ -211,7 +207,7 @@ export default defineBackground(() => {
       if (draft.videoMaterials?.length) result.suggestions.push(settings.llmIncludeImages
         ? "视频视觉评价仅依据已发送的采样画面；声音评价以各视频返回的音频证据为准，不包含精确口型或音画同步检测。"
         : "视频画面发送已关闭，本次没有进行视频视觉评价。");
-      return { ok: true, result, creativeMemory: draft.creativeMemory, videoEvidence: (draft.videoMaterials || []).map(({ frames, observations, ...video }) => ({
+      return { ok: true, result: { ...result, teamReview: Boolean(team) }, ticket, feedbackNotice, creativeMemory: draft.creativeMemory, videoEvidence: (draft.videoMaterials || []).map(({ frames, observations, ...video }) => ({
         ...video, frameCount: frames?.length || 0,
         sampledTimestamps: (frames || []).map(frame => frame.timestamp)
       })) };
@@ -223,6 +219,8 @@ export default defineBackground(() => {
         diagnostics:
           error instanceof LlmRequestError ? error.diagnostics : undefined
       };
+    } finally {
+      if (progressTimer !== undefined) clearInterval(progressTimer);
     }
   }));
 });

@@ -2,7 +2,7 @@
 
 Companion 0.1.29 calls the independently packaged `acu-video-mcp` 0.2.3 native
 host `com.acucompute.video`. Runtime prepares this verified external tool during
-one-click setup and assigns it through official Magpie's standard Library API.
+one-click setup and assigns it through the standard Library API of ACU内核.
 There is no kernel patch, private video API, Runtime decoder or npm bootstrap.
 
 The self-contained tool bundles upstream claude-video-vision and dependencies.
@@ -23,7 +23,7 @@ audio failure preserves visual review. There is no precise lip-sync measurement.
 Existing output is unbound
 to edited prompts unless generation provenance is available. Advice is read-only.
 
-Unchanged official Magpie can upgrade independently. Once the external native
+ACU内核 can upgrade independently without a patch. Once the external native
 host is registered, video reading does not require Runtime's window to remain
 open. First Chrome unpacked-extension loading and update reload remain manual
 browser confirmations. No generation or paid inference runs during connection.
