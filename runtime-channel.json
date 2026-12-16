@@ -2,10 +2,10 @@
   "schema": 1,
   "packages": {
     "companion": {
-      "version": "0.1.38",
-      "url": "https://github.com/jerry0012009/acu-tapnow/releases/download/v0.1.38/tapnow-companion-0.1.38-chrome.zip",
-      "sha256": "2dd2ccadcd968565a083dadc263249643f46eea45d6f585b17f667d12ed705c7",
-      "size": 118908
+      "version": "0.1.39",
+      "url": "https://github.com/jerry0012009/acu-tapnow/releases/download/v0.1.39/tapnow-companion-0.1.39-chrome.zip",
+      "sha256": "c835fd2353721f040f25551329f2a916486ca21f7f2a36b239af0c556faf10e5",
+      "size": 122753
     },
     "backup": {
       "version": "0.1.35",
